@@ -125,12 +125,12 @@ This project is provided for educational and personal use.
 ---
 
 <p align="center">
-  <b>Made with ❤️ for ReelX</b>
+  <b>Made with 💜 for ReelX</b>
 </p>
 ---
 
 <p align="center">
-  **ساخته شده توسط تیم فناوری نوین کامپیوتر**
+  Created by Mohammad Mahdi Hassani 🚀
 </p>
 
 <p align="center">
