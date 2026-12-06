@@ -14,9 +14,9 @@ import re
 from pathlib import Path
 from urllib.parse import urlparse
 
-from telegram import Update, InputMediaPhoto, InputMediaVideo
+from telegram import Update, InputMediaPhoto, InputMediaVideo, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ChatAction
-from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
 import yt_dlp
 
 logging.basicConfig(
@@ -53,11 +53,27 @@ def extract_instagram_url(text):
         return None
 
 
-def download_instagram(url, destination):
+def download_instagram(url, destination, quality="best"):
     destination = Path(destination)
+    quality_caps = {
+        "144": 144,
+        "360": 360,
+        "480": 480,
+        "720": 720,
+        "1080": 1080,
+    }
+    if quality == "best":
+        format_selector = "bestvideo+bestaudio/best"
+    else:
+        cap = quality_caps.get(str(quality), 1080)
+        format_selector = (
+            f"bestvideo[height<={cap}]+bestaudio/"
+            f"best[height<={cap}]/best"
+        )
+
     options = {
         "outtmpl": str(destination / "%(autonumber)03d_%(id)s.%(ext)s"),
-        "format": "best[ext=mp4]/best",
+        "format": format_selector,
         "merge_output_format": "mp4",
         "noplaylist": False,
         "quiet": True,
@@ -176,8 +192,7 @@ async def send_files(message, files, uploader, description):
 
 async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
-    user = update.effective_user
-    if not message or not user or not message.text:
+    if not message or not message.text:
         return
 
     url = extract_instagram_url(message.text)
@@ -185,32 +200,94 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text("لطفاً یک لینک معتبر پست یا ریلز اینستاگرام بفرست.")
         return
 
+    # Keep the URL per user until they choose a quality.
+    context.user_data["pending_url"] = url
+    keyboard = [
+        [
+            InlineKeyboardButton("144p", callback_data="quality:144"),
+            InlineKeyboardButton("360p", callback_data="quality:360"),
+        ],
+        [
+            InlineKeyboardButton("480p", callback_data="quality:480"),
+            InlineKeyboardButton("720p HD", callback_data="quality:720"),
+        ],
+        [
+            InlineKeyboardButton("1080p Full HD", callback_data="quality:1080"),
+            InlineKeyboardButton("بهترین کیفیت", callback_data="quality:best"),
+        ],
+    ]
+    await message.reply_text(
+        "🎬 کیفیت موردنظر برای دانلود را انتخاب کن:",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+    )
+
+
+async def download_selected_quality(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+    if not query:
+        return
+
+    await query.answer()
+    url = context.user_data.get("pending_url")
+    if not url:
+        await query.edit_message_text(
+            "این درخواست منقضی شده است. لطفاً لینک اینستاگرام را دوباره بفرست."
+        )
+        return
+
+    user = query.from_user
+    if not user:
+        return
+
     now = time.monotonic()
     elapsed = now - last_request.get(user.id, 0)
     if elapsed < USER_COOLDOWN:
-        await message.reply_text(f"لطفاً {max(1, int(USER_COOLDOWN-elapsed))} ثانیه صبر کن.")
+        await query.edit_message_text(
+            f"لطفاً {max(1, int(USER_COOLDOWN - elapsed))} ثانیه صبر کن و دوباره لینک را بفرست."
+        )
         return
+
     if user.id in busy_users:
-        await message.reply_text("درخواست قبلی هنوز در حال پردازش است.")
+        await query.edit_message_text("درخواست قبلی هنوز در حال پردازش است.")
         return
+
+    quality = query.data.split(":", 1)[1]
+    quality_names = {
+        "144": "144p",
+        "360": "360p",
+        "480": "480p",
+        "720": "720p",
+        "1080": "1080p",
+        "best": "بهترین کیفیت موجود",
+    }
+    quality_label = quality_names.get(quality, "بهترین کیفیت موجود")
 
     last_request[user.id] = now
     busy_users.add(user.id)
     context.user_data["cancel_requested"] = False
-    status = await message.reply_text("⏳ در حال بررسی و دانلود لینک…")
+    context.user_data.pop("pending_url", None)
 
+    status = query.message
     try:
+        await status.edit_text(
+            f"⏳ در حال دانلود با کیفیت {quality_label}…"
+        )
         async with semaphore:
-            await context.bot.send_chat_action(message.chat_id, ChatAction.TYPING)
+            await context.bot.send_chat_action(status.chat_id, ChatAction.TYPING)
             with tempfile.TemporaryDirectory(prefix="reelx_") as temp:
                 files, uploader, description = await asyncio.to_thread(
-                    download_instagram, url, temp
+                    download_instagram, url, temp, quality
                 )
                 if context.user_data.get("cancel_requested"):
                     await status.edit_text("درخواست لغو شد.")
                     return
-                await status.edit_text("✅ دانلود شد؛ در حال ارسال به تلگرام…")
-                await send_files(message, files, uploader, description)
+
+                await status.edit_text(
+                    f"✅ دانلود انجام شد؛ در حال ارسال فایل با کیفیت انتخابی {quality_label}…"
+                )
+                await send_files(status, files, uploader, description)
                 try:
                     await status.delete()
                 except Exception:
@@ -222,7 +299,7 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as exc:
         logger.exception("Download/send failed: %s", exc)
         await status.edit_text(
-            "هنگام دانلود یا ارسال خطایی رخ داد. جزئیات خطا در پنجره برنامه ثبت شده است."
+            "هنگام دانلود یا ارسال خطایی رخ داد. ممکن است کیفیت انتخابی موجود نباشد یا حجم فایل بیش از حد مجاز باشد."
         )
     finally:
         busy_users.discard(user.id)
@@ -251,6 +328,7 @@ def main():
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("about", about))
     app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(CallbackQueryHandler(download_selected_quality, pattern=r"^quality:(144|360|480|720|1080|best)$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
     app.add_error_handler(error_handler)
 
